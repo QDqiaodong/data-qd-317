@@ -22,6 +22,67 @@ After operations create an empty directory at the lost volume's original path, c
 
 When all three volumes are healthy and no operation is in flight, storage stays within measured budgets over the total published payload `L`: each volume directory holds at most `0.75·L + 1 MiB`, the four directories together at most `2·L + 4 MiB`, and the control directory at most 2 MiB (sums of regular-file `st_size`).
 
+## Coordinator patch synthesis
+
+A deployment site normally receives only a phase's synthesized update from the
+coordinator and may then be disconnected from it. `Rendezvous.patches(phase)`
+(on an ordinary `results=True` database) synthesizes that update from every
+seat's already published result, leaving arrival, submission and raw block
+reads on their original contract. Each seat's first block is a canonical ASCII
+decimal baseline phase `base` (`-1 <= base < phase`, `-1` for the seed); later
+blocks each hold a 4-byte big-endian unsigned page number (starting at 0, below
+8192, possibly out of order within a seat), the 32-byte SHA-256 of the old page
+and the 64 KiB new page. The usual seat, phase and submission limits apply.
+
+`patches` returns `not_published` before publication and `invalid_patch` for a
+published phase with a missing or malformed first block, an illegal page number
+or a malformed record. A differing baseline, or the same page supplied with a
+different old hash or new bytes, is `conflict`. Otherwise it returns
+`(base, pages)` where `pages` streams `(page, old_digest, new_bytes)` tuples in
+ascending page number with cross-seat duplicates removed (empty updates are
+allowed). The whole phase's format and conflicts are settled before the stream
+is handed out.
+
+## Deployment-side installation
+
+`Deployment(directory, seed=None)` maintains a self-contained site mirror. The
+first use requires an empty directory and an independent seed of 1..8192
+consecutive 64 KiB pages (bytes, an iterable of pages or a file path); later
+processes reopen it from the directory alone. `active()` returns `(phase, pages)`
+with the image fixed at call time, streaming raw page bytes by ascending page
+number; even if the caller pauses while another process activates a newer phase,
+draining the original stream still delivers exactly the original image.
+
+`stage(phase, base, pages)` consumes one `(page, old_digest, new_bytes)` stream
+for a target phase 0..63 with `-1 <= base < phase`. The request must start from
+the active phase (`wrong_base` otherwise); a page preimage that does not match
+the local bytes (including pages rewritten by the baseline phase) is
+`preimage_mismatch`. Malformed parameters or records (including out-of-range,
+duplicate or out-of-order pages) raise `ValueError`, and upstream exceptions
+propagate. Any failure leaves the active image unchanged and the request
+unactivatable. Success returns `prepared` after durably saving the update without
+switching the active image; only one phase may be pending. Retrying the same
+`(phase, base)` returns `prepared`, an already-effective phase returns
+`installed`, and any other request meeting a pending phase returns `busy`
+without consuming its input.
+
+`activate(phase, *, on_ready=None)` returns `not_prepared` without matching
+prepared data and `installed` on success or when retried against the current
+active phase. On the first activation the optional callback runs after the data
+is durably prepared and while the old image is still active; another process may
+open and read the old image during it. Killing the activator or raising from the
+callback still lets a reopen produce the complete old image and re-activate from
+the prepared data. A crash during the switch leaves either the complete old or
+the complete new image visible; if still old, preparation can resume. Writes
+serialize while reads run in parallel.
+
+The directory holds every persistent, temporary and orphaned file and its
+regular-file `st_size` sum stays within `N + 2D + 2 MiB`, where `N` is the seed
+and `D` the total content length of activated and prepared/pending valid updates
+(counting a page once per phase) — including while a callback is paused and
+after reopening. Patch synthesis, `stage`, `activate` and `active` (with stream
+consumption) each stay within a 16 MiB process peak-RSS increase.
+
 ## Run locally
 
 Python 3.9+ and the standard library. The demo creates a temporary cohort, then uses a separate Python process as the final participant.

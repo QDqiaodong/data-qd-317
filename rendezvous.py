@@ -13,11 +13,21 @@ coordinates three dedicated payload directories.  Bodies are erasure-coded
 published reads or new commits, and an online, kill-resumable ``repair``
 rebuilds a replaced empty volume.  It does not use the single-file on-disk
 format and is reached only through the :meth:`Rendezvous.resilient` factory.
+
+``Rendezvous.patches(phase)`` synthesizes a phase's paginating update from the
+seats' published results, and :class:`Deployment` installs such updates into a
+self-contained site mirror that can be reopened and activated without the
+coordinator.  Both use only the standard library and leave the ordinary
+``results=True`` arrival, submission and raw-read contracts unchanged.
 """
+import fcntl
+import hashlib
 import json
 import os
 import sqlite3
 import stat
+import struct
+import tempfile
 import threading
 from contextlib import closing, contextmanager
 
@@ -68,6 +78,18 @@ REPAIRED = 'repaired'
 UNAVAILABLE = 'unavailable'
 MAX_SEAT_BYTES = 128
 MI = 1024 * 1024
+
+# Coordinator patch synthesis (Rendezvous.patches) and deployment installs.
+MAX_PAGES = 8192
+PAGE_SIZE = 64 * 1024
+MAX_SEED_PAGES = 8192
+MAX_TARGET_PHASE = 63
+INVALID_PATCH = 'invalid_patch'
+CONFLICT = 'conflict'
+WRONG_BASE = 'wrong_base'
+PREIMAGE_MISMATCH = 'preimage_mismatch'
+INSTALLED = 'installed'
+BUSY = 'busy'
 
 
 class ResultUnavailable(Exception):
@@ -496,6 +518,125 @@ class Rendezvous:
                 yield row[0]
         finally:
             conn.close()
+
+    # -------------------------------------------------- patch synthesis
+    @staticmethod
+    def _parse_patch_base(data):
+        """Decode a canonical ASCII decimal baseline phase, else ``None``."""
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            return None
+        try:
+            text = bytes(data).decode('ascii')
+        except UnicodeDecodeError:
+            return None
+        digits = text[1:] if text[:1] == '-' else text
+        if not digits or not all('0' <= ch <= '9' for ch in digits):
+            return None
+        if len(digits) > 1 and digits[0] == '0':
+            return None
+        if text[:1] == '-' and digits != '1':
+            return None
+        return int(text)
+
+    @staticmethod
+    def _parse_patch_record(data):
+        """Decode one 4+32+64KiB page record, else ``None``."""
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            return None
+        data = bytes(data)
+        if len(data) != 4 + 32 + PAGE_SIZE:
+            return None
+        page = struct.unpack('>I', data[:4])[0]
+        if page >= MAX_PAGES:
+            return None
+        return page, data[4:36], data[36:]
+
+    def _iter_pages(self, phase, page_list, merged):
+        conn = sqlite3.connect(self.path, timeout=10)
+        try:
+            conn.execute('PRAGMA busy_timeout = 10000')
+            for page in page_list:
+                _, member, seq = merged[page]
+                row = conn.execute(
+                    'SELECT data FROM chunks WHERE phase=? AND member=? AND seq=?',
+                    (phase, member, seq)).fetchone()
+                if row is None:
+                    raise ResultUnavailable('page %d disappeared' % page)
+                _, old, new = self._parse_patch_record(row[0])
+                yield page, old, new
+        finally:
+            conn.close()
+
+    def patches(self, phase):
+        """Synthesize one phase's paginating update from each seat's result.
+
+        Each seat publishes a canonical ASCII decimal baseline phase ``base``
+        (``-1 <= base < phase``, ``-1`` for the seed) as its first block, then
+        zero or more page records: 4-byte big-endian unsigned page number,
+        32-byte old-page SHA-256 and the 64 KiB replacement page.  Pages may
+        arrive out of order within a seat.  Whenever two seats supply the same
+        page with different old hashes or different new bytes the phase is a
+        ``conflict``; a malformed record makes it ``invalid_patch`` and a phase
+        that has not completed reads back as ``not_published``.
+
+        The format of the whole phase is settled before delivery, so a stream
+        is only handed out once it is known to be free of format errors and
+        conflicts.  It yields ``(page, old_digest, new_bytes)`` tuples ordered
+        by page number with cross-seat duplicates removed: equal duplicate
+        records are folded away while even one differing copy is a conflict,
+        which also collapses equal updates of the same page within one seat.
+        Since only digests/references are retained, the streaming delivery
+        stays within the small-memory budget even for large updates.
+        """
+        if not self.results_mode:
+            raise ValueError('patches requires results=True')
+        self._check_phase(phase)
+        with self._db() as db:
+            current_phase = db.execute(
+                'SELECT phase FROM rounds WHERE id=1').fetchone()[0]
+            rows = db.execute(
+                'SELECT member FROM results WHERE phase=? ORDER BY member',
+                (phase,)).fetchall()
+        if phase >= current_phase or not rows:
+            return NOT_PUBLISHED
+        bases = {}
+        merged = {}
+        for (member,) in rows:
+            conn = sqlite3.connect(self.path, timeout=10)
+            try:
+                conn.execute('PRAGMA busy_timeout = 10000')
+                cursor = conn.execute(
+                    'SELECT seq, data FROM chunks WHERE phase=? AND member=? '
+                    'ORDER BY seq', (phase, member))
+                first = cursor.fetchone()
+                if first is None or first[0] != 0:
+                    return INVALID_PATCH
+                base = self._parse_patch_base(first[1])
+                if base is None or not -1 <= base < phase:
+                    return INVALID_PATCH
+                bases[member] = base
+                while True:
+                    row = cursor.fetchone()
+                    if row is None:
+                        break
+                    record = self._parse_patch_record(row[1])
+                    if record is None:
+                        return INVALID_PATCH
+                    page, old, new = record
+                    digest = hashlib.sha256(bytes(old) + bytes(new)).digest()
+                    prior = merged.get(page)
+                    if prior is not None and prior[0] != digest:
+                        return CONFLICT
+                    merged[page] = (digest, member, row[0])
+            finally:
+                conn.close()
+
+        if len(set(bases.values())) != 1:
+            # A merged update applies to one baseline only; seats that paginate
+            # from different baselines cannot be combined safely.
+            return CONFLICT
+        return bases.popitem()[1], self._iter_pages(
+            phase, sorted(merged), merged)
 
     @classmethod
     def routed(cls, control, members, source=None):
@@ -2460,3 +2601,574 @@ def _resilient_factory(control, members, volumes):
     # On reopen the volume directories may be missing; only the control
     # directory is required to keep serving in a degraded state.
     return ResilientRendezvous(control_path, members, volume_paths, creating)
+
+# ------------------------------------------------------------ deployment site
+_DEPLOY_DDL = (
+    'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS manifest ('
+    '  phase INTEGER PRIMARY KEY, bases TEXT, npages INTEGER NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS pages ('
+    '  phase INTEGER NOT NULL, page INTEGER NOT NULL,'
+    '  old_hash BLOB NOT NULL, new_hash BLOB NOT NULL,'
+    '  PRIMARY KEY (phase, page))',
+)
+
+
+def _sha(data):
+    return hashlib.sha256(data).digest()
+
+
+def _page_path(phases_dir, phase, page):
+    # Paths stay short and sortable thanks to the page ceiling.
+    return os.path.join(phases_dir, '%02d' % phase, '%04d' % page + '.pg')
+
+
+def _atomic_page_write(path, data, tmpdir):
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=tmpdir, prefix='.tmp-page-')
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.rename(tmp, path)
+    except BaseException:
+        _unlink_quiet(tmp)
+        raise
+    _fsync_dir(directory)
+
+
+class Deployment:
+    """Site-side installed mirror of the coordinator's paginating updates.
+
+    The directory is self-contained: ``seed.pages`` is the seed image (1..8192
+    consecutive 64 KiB pages), ``manifest.db`` records the active phase (the
+    seed is phase ``-1``) and every prepared phase's page digests,
+    ``phases/<p>/<page>.pg`` holds the landed page bytes, and ``tmp/`` holds
+    temporary files (including any a killed process leaves behind).  Writers
+    serialize on ``lock`` (an ``flock``), so writes never overlap; readers are
+    lock-free and may run while another process stages, activates or dies.
+
+    Persistent growth stays within ``N + 2D + 2 MiB``: the seed of ``N`` bytes,
+    the manifest and page digests, and at most one retained body copy per
+    prepared-or-activated update.  In-flight readers only pin directory
+    entries they already opened, and phase files are never deleted after an
+    activation, so activation does not have to retain a second copy.
+    """
+
+    _SEED = 'seed.pages'
+    _DB = 'manifest.db'
+    _LOCK = 'lock'
+    _TMP = 'tmp'
+    _PHASES = 'phases'
+
+    def __init__(self, directory, seed=None):
+        self.directory = os.path.abspath(os.fspath(directory))
+        self._seed = os.path.join(self.directory, self._SEED)
+        self._db_path = os.path.join(self.directory, self._DB)
+        self._lock_path = os.path.join(self.directory, self._LOCK)
+        self._tmp = os.path.join(self.directory, self._TMP)
+        self._phases = os.path.join(self.directory, self._PHASES)
+        if seed is not None:
+            self._create(seed)
+        elif not os.path.isdir(self.directory):
+            raise ValueError('deployment directory does not exist')
+        self._recover()
+
+    # --------------------------------------------------------------- setup
+    @staticmethod
+    def _seed_chunks(seed):
+        if isinstance(seed, (str, os.PathLike)):
+            try:
+                size = os.stat(os.fspath(seed)).st_size
+            except OSError as exc:
+                raise ValueError('the seed file cannot be read: %s' % exc) from exc
+            if size % PAGE_SIZE:
+                raise ValueError('the seed is 1..8192 whole 64 KiB pages')
+            pages = size // PAGE_SIZE
+            if not 1 <= pages <= MAX_SEED_PAGES:
+                raise ValueError('the seed is 1..8192 whole 64 KiB pages')
+
+            def file_chunks():
+                with open(os.fspath(seed), 'rb') as handle:
+                    for _ in range(pages):
+                        chunk = handle.read(PAGE_SIZE)
+                        if len(chunk) != PAGE_SIZE:
+                            raise ValueError('the seed file is truncated')
+                        yield chunk
+
+            return file_chunks()
+        if isinstance(seed, (bytes, bytearray, memoryview)):
+            data = bytes(seed)
+            if len(data) % PAGE_SIZE:
+                raise ValueError('the seed is 1..8192 whole 64 KiB pages')
+            pages = len(data) // PAGE_SIZE
+            if not 1 <= pages <= MAX_SEED_PAGES:
+                raise ValueError('the seed is 1..8192 whole 64 KiB pages')
+            return (data[i * PAGE_SIZE:(i + 1) * PAGE_SIZE] for i in range(pages))
+        try:
+            iterator = iter(seed)
+        except TypeError as exc:
+            raise ValueError('the seed is 1..8192 whole 64 KiB pages') from exc
+
+        def checked():
+            count = 0
+            for chunk in iterator:
+                if (not isinstance(chunk, (bytes, bytearray, memoryview))
+                        or len(chunk) != PAGE_SIZE):
+                    raise ValueError('the seed is 1..8192 whole 64 KiB pages')
+                count += 1
+                if count > MAX_SEED_PAGES:
+                    raise ValueError('the seed is 1..8192 whole 64 KiB pages')
+                yield bytes(chunk)
+            if count < 1:
+                raise ValueError('the seed is 1..8192 whole 64 KiB pages')
+
+        return checked()
+
+    def _create(self, seed):
+        made_directory = False
+        if os.path.exists(self.directory):
+            if not os.path.isdir(self.directory):
+                raise ValueError('deployment path must be a directory')
+            if os.listdir(self.directory):
+                raise ValueError('deployment directory is not empty')
+        else:
+            os.makedirs(self.directory)
+            made_directory = True
+        created = []
+        try:
+            self._write_seed(seed)
+            created = [self._tmp, self._phases]
+            os.makedirs(self._tmp)
+            os.makedirs(self._phases)
+            self._init_manifest()
+        except BaseException:
+            _unlink_quiet(self._seed)
+            for suffix in ('', '-wal', '-shm'):
+                _unlink_quiet(self._db_path + suffix)
+            for path in created:
+                _rmtree_quiet(path)
+            if made_directory:
+                _rmtree_quiet(self.directory)
+            raise
+
+    def _write_seed(self, seed):
+        fd, tmp = tempfile.mkstemp(dir=self.directory, prefix='.tmp-seed-')
+        try:
+            count = 0
+            with os.fdopen(fd, 'wb') as handle:
+                for chunk in self._seed_chunks(seed):
+                    count += 1
+                    handle.write(chunk)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.rename(tmp, self._seed)
+        except BaseException:
+            _unlink_quiet(tmp)
+            raise
+        _fsync_dir(self.directory)
+        self._seed_pages = count
+
+    def _init_manifest(self):
+        conn = sqlite3.connect(self._db_path, timeout=30, isolation_level=None)
+        try:
+            conn.execute('PRAGMA busy_timeout = 30000')
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute('PRAGMA synchronous=NORMAL')
+            conn.execute('BEGIN IMMEDIATE')
+            for statement in _DEPLOY_DDL:
+                conn.execute(statement)
+            conn.execute("INSERT INTO meta(key, value) VALUES ('active', '-1')")
+            conn.execute("INSERT INTO meta(key, value) VALUES ('npages', ?)",
+                         (str(self._seed_pages),))
+            conn.execute('COMMIT')
+            conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        except BaseException:
+            try:
+                conn.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+        _fsync_dir(self.directory)
+
+    def _recover(self):
+        """Best-effort cleanup of temporary and killed staging leftovers.
+
+        It only runs while no writer is inside a critical section.  If another
+        process holds the write lock (for example a paused ``activate``
+        callback), opening still succeeds immediately so the old image can be
+        read; that writer finishes its own cleanup.
+        """
+        if not os.path.isdir(self.directory):
+            raise ValueError('deployment directory does not exist')
+        if not os.path.isdir(self._tmp):
+            os.makedirs(self._tmp)
+        if not os.path.isdir(self._phases):
+            os.makedirs(self._phases)
+        if not os.path.exists(self._db_path):
+            raise ValueError('deployment directory is not a valid store')
+        handle = open(self._lock_path, 'a+b')
+        acquired = False
+        try:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except OSError:
+                return
+            for name in os.listdir(self._tmp):
+                _unlink_quiet(os.path.join(self._tmp, name))
+            conn = sqlite3.connect(self._db_path, timeout=30, isolation_level=None)
+            try:
+                conn.execute('PRAGMA busy_timeout = 30000')
+                conn.execute('PRAGMA journal_mode=WAL')
+                conn.execute('BEGIN IMMEDIATE')
+                if conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' "
+                        "AND name='meta'").fetchone() is None:
+                    raise ValueError('deployment directory is not a valid store')
+                staging = conn.execute(
+                    "SELECT value FROM meta WHERE key='staging'").fetchone()
+                if staging is not None:
+                    phase = int(staging[0])
+                    _rmtree_quiet(os.path.join(self._phases, '%02d' % phase))
+                    self._purge(conn, phase)
+                    conn.execute("DELETE FROM meta WHERE key='staging'")
+                conn.execute('COMMIT')
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            raise ValueError(
+                'deployment directory is not a valid store: %s' % exc)
+        finally:
+            if acquired:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            handle.close()
+
+    # ------------------------------------------------------------ internals
+    def _npages(self):
+        conn = sqlite3.connect(self._db_path, timeout=10)
+        try:
+            conn.execute('PRAGMA busy_timeout = 10000')
+            return int(conn.execute(
+                "SELECT value FROM meta WHERE key='npages'").fetchone()[0])
+        finally:
+            conn.close()
+
+    def _active(self):
+        conn = sqlite3.connect(self._db_path, timeout=10)
+        try:
+            conn.execute('PRAGMA busy_timeout = 10000')
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key='active'").fetchone()
+        finally:
+            conn.close()
+        return None if row is None else int(row[0])
+
+    def _seed_page(self, page):
+        with open(self._seed, 'rb') as handle:
+            handle.seek(page * PAGE_SIZE)
+            data = handle.read(PAGE_SIZE)
+        if len(data) != PAGE_SIZE:
+            raise ResultUnavailable('the seed image is incomplete')
+        return data
+
+    def _page_file(self, phase, page):
+        with open(_page_path(self._phases, phase, page), 'rb') as handle:
+            data = handle.read(PAGE_SIZE)
+        if len(data) != PAGE_SIZE:
+            raise ResultUnavailable('a stored page is incomplete')
+        return data
+
+    def _resolve(self, conn, upto, page):
+        """Bytes of *page* in the image as of phase *upto*.
+
+        The newest phase at or below *upto* that rewrote the page wins; no
+        such phase means the page still comes from the seed.
+        """
+        row = conn.execute(
+            'SELECT MAX(phase) FROM pages WHERE phase<=? AND page=?',
+            (upto, page)).fetchone()
+        newest = row[0] if row else None
+        if newest is None:
+            return self._seed_page(page)
+        return self._page_file(newest, page)
+
+    @contextmanager
+    def _writer(self):
+        os.makedirs(self._tmp, exist_ok=True)
+        handle = open(self._lock_path, 'a+b')
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            finally:
+                handle.close()
+
+    def _connect(self):
+        conn = sqlite3.connect(self._db_path, timeout=30, isolation_level=None)
+        conn.execute('PRAGMA busy_timeout = 30000')
+        return conn
+
+    @staticmethod
+    def _close_stream(pages):
+        close = getattr(pages, 'close', None)
+        if close is not None:
+            try:
+                close()
+            except TypeError:
+                pass
+
+    def _purge(self, conn, phase):
+        conn.execute('DELETE FROM pages WHERE phase=?', (phase,))
+        conn.execute('DELETE FROM manifest WHERE phase=?', (phase,))
+
+    # ---------------------------------------------------------------- API
+    def active(self):
+        """Pin the active image and stream its raw pages in page order.
+
+        ``(phase, pages)`` names the phase that was active when called and
+        yields the whole image at that phase, one 64 KiB page per index.  Even
+        if the caller pauses and another process activates a newer phase, this
+        stream keeps resolving against the pinned phase and phase files are
+        never removed, so draining it delivers exactly the original image.
+        """
+        phase = self._active()
+        return phase, self._stream_image(phase)
+
+    def _stream_image(self, upto):
+        npages = self._npages()
+        if npages < 1:
+            raise ValueError('the seeded image has no pages')
+        conn = sqlite3.connect(self._db_path, timeout=10)
+        try:
+            conn.execute('PRAGMA busy_timeout = 10000')
+            rows = conn.execute(
+                'SELECT phase, page FROM pages WHERE phase<=? ORDER BY phase',
+                (upto,)).fetchall()
+        finally:
+            conn.close()
+        newest = {}
+        for phase, page in rows:
+            newest[page] = phase
+        for page in range(npages):
+            phase = newest.get(page)
+            if phase is None:
+                yield self._seed_page(page)
+            else:
+                yield self._page_file(phase, page)
+
+    def stage(self, phase, base, pages):
+        """Consume one update stream and prepare *phase* for activation.
+
+        The stream is only read when this request may make progress; the
+        ``installed`` / ``prepared`` / ``busy`` / ``wrong_base`` outcomes
+        return without touching it.  On ``prepared`` the update is durable but
+        the active image is unchanged.  Any failure leaves the active image
+        unchanged and this request unable to activate until a successful retry.
+        """
+        if not _is_real_int(phase) or not 0 <= phase <= MAX_TARGET_PHASE:
+            raise ValueError('phase must be an integer in 0..63')
+        if not _is_real_int(base) or not -1 <= base < phase:
+            raise ValueError('-1 <= base < phase is required')
+        with self._writer():
+            npages = self._npages()
+            for name in os.listdir(self._tmp):
+                _unlink_quiet(os.path.join(self._tmp, name))
+            with closing(self._connect()) as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                active = int(conn.execute(
+                    "SELECT value FROM meta WHERE key='active'").fetchone()[0])
+                row = conn.execute(
+                    "SELECT value FROM meta WHERE key='prepared'").fetchone()
+                prepared = None if row is None else int(row[0])
+                if prepared == phase:
+                    manifest = conn.execute(
+                        'SELECT bases FROM manifest WHERE phase=?',
+                        (phase,)).fetchone()
+                    bases = () if manifest is None else json.loads(manifest[0])
+                    if base in bases:
+                        conn.execute('ROLLBACK')
+                        self._close_stream(pages)
+                        return PREPARED
+                    # Retrying the same phase from another baseline replaces
+                    # its pending data rather than refusing the request.
+                if active == phase:
+                    conn.execute('ROLLBACK')
+                    self._close_stream(pages)
+                    return INSTALLED
+                if prepared is not None:
+                    conn.execute('ROLLBACK')
+                    self._close_stream(pages)
+                    return BUSY
+                if active != base:
+                    conn.execute('ROLLBACK')
+                    self._close_stream(pages)
+                    return WRONG_BASE
+                # From here the input decides.  Reset any stale attempt and
+                # mark this phase as staging so a kill can be cleaned up.
+                self._purge(conn, phase)
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) "
+                    "VALUES ('staging', ?)", (str(phase),))
+                conn.execute('COMMIT')
+            try:
+                outcome = self._prepare(phase, base, npages, pages)
+            except BaseException:
+                self._abandon(phase)
+                raise
+            if outcome != PREPARED:
+                self._abandon(phase)
+                self._close_stream(pages)
+                return outcome
+            with closing(self._connect()) as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) "
+                    "VALUES ('prepared', ?)", (str(phase),))
+                conn.execute("DELETE FROM meta WHERE key='staging'")
+                conn.execute('COMMIT')
+                conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            _fsync_dir(self.directory)
+            self._close_stream(pages)
+            return PREPARED
+
+    def _prepare(self, phase, base, npages, pages):
+        try:
+            iterator = iter(pages)
+        except TypeError as exc:
+            raise ValueError(
+                'pages must be an iterable of update triples') from exc
+        target_dir = os.path.join(self._phases, '%02d' % phase)
+        first = last = None
+        count = 0
+        conn = self._connect()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                for item in iterator:
+                    page, old, new = self._check_record(item, npages)
+                    if first is not None and page <= last:
+                        raise ValueError(
+                            'updates must be in strictly ascending page order')
+                    first = page if first is None else first
+                    last = page
+                    count += 1
+                    if _sha(self._resolve(conn, base, page)) != old:
+                        conn.execute('ROLLBACK')
+                        return PREIMAGE_MISMATCH
+                    conn.execute(
+                        'INSERT INTO pages(phase, page, old_hash, new_hash) '
+                        'VALUES (?, ?, ?, ?)',
+                        (phase, page, old, _sha(new)))
+                    _atomic_page_write(
+                        _page_path(self._phases, phase, page), new, self._tmp)
+                conn.execute(
+                    'INSERT INTO manifest(phase, bases, npages) VALUES (?, ?, ?)',
+                    (phase, json.dumps([base]), count))
+                conn.execute('COMMIT')
+            except BaseException:
+                try:
+                    conn.execute('ROLLBACK')
+                except sqlite3.Error:
+                    pass
+                raise
+        finally:
+            conn.close()
+        _fsync_dir(target_dir)
+        _fsync_dir(self.directory)
+        return PREPARED
+
+    @staticmethod
+    def _check_record(item, npages):
+        if not isinstance(item, (tuple, list)) or len(item) != 3:
+            raise ValueError(
+                'each update must be a (page, old_digest, new_bytes) triple')
+        page, old, new = item
+        if not _is_real_int(page) or not 0 <= page < npages or page >= MAX_PAGES:
+            raise ValueError('page is outside the local image')
+        if not isinstance(old, (bytes, bytearray, memoryview)):
+            raise ValueError('the old digest must be 32 bytes')
+        old = bytes(old)
+        if len(old) != 32:
+            raise ValueError('the old digest must be 32 bytes')
+        if not isinstance(new, (bytes, bytearray, memoryview)):
+            raise ValueError('the new page must be 64 KiB bytes')
+        new = bytes(new)
+        if len(new) != PAGE_SIZE:
+            raise ValueError('the new page must be 64 KiB bytes')
+        return page, old, new
+
+    def _abandon(self, phase):
+        try:
+            with closing(self._connect()) as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                self._purge(conn, phase)
+                conn.execute("DELETE FROM meta WHERE key='staging'")
+                conn.execute('COMMIT')
+        except sqlite3.Error:
+            pass
+        _rmtree_quiet(os.path.join(self._phases, '%02d' % phase))
+
+    def activate(self, phase, *, on_ready=None):
+        """Make a prepared phase the active image.
+
+        ``on_ready`` runs on the first flip, once the local data is durably
+        prepared and while the old image is still active; other processes may
+        open and read the old image during it.  If the process dies in the
+        callback or while the pointer flips, reopening sees a complete old or
+        complete new image, and the prepared data remains so activation can be
+        retried.
+        """
+        if not _is_real_int(phase) or not 0 <= phase <= MAX_TARGET_PHASE:
+            raise ValueError('phase must be an integer in 0..63')
+        if on_ready is not None and not callable(on_ready):
+            raise ValueError('on_ready must be callable')
+        with self._writer():
+            with closing(self._connect()) as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                active = int(conn.execute(
+                    "SELECT value FROM meta WHERE key='active'").fetchone()[0])
+                row = conn.execute(
+                    "SELECT value FROM meta WHERE key='prepared'").fetchone()
+                prepared = None if row is None else int(row[0])
+                has_manifest = conn.execute(
+                    'SELECT 1 FROM manifest WHERE phase=?',
+                    (phase,)).fetchone() is not None
+                conn.execute('ROLLBACK')
+            if active == phase:
+                return INSTALLED
+            if prepared != phase or not has_manifest:
+                return NOT_PREPARED
+            if on_ready is not None:
+                on_ready()
+            with closing(self._connect()) as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                active = int(conn.execute(
+                    "SELECT value FROM meta WHERE key='active'").fetchone()[0])
+                row = conn.execute(
+                    "SELECT value FROM meta WHERE key='prepared'").fetchone()
+                prepared = None if row is None else int(row[0])
+                if active == phase:
+                    conn.execute('ROLLBACK')
+                    return INSTALLED
+                if prepared != phase:
+                    conn.execute('ROLLBACK')
+                    return NOT_PREPARED
+                # One atomic flip: readers resolve the pointer before opening
+                # files, so a crash leaves the whole old or the whole new image.
+                conn.execute(
+                    "UPDATE meta SET value=? WHERE key='active'", (str(phase),))
+                conn.execute("DELETE FROM meta WHERE key='prepared'")
+                conn.execute('COMMIT')
+                conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            _fsync_dir(self.directory)
+            return INSTALLED
