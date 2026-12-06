@@ -5,6 +5,14 @@ Pass ``results=True`` to create a results database: fixed seats (1..16),
 per-seat generations, pausable byte-chunk submissions, atomic per-phase
 publication and streaming reads.  The two on-disk modes are incompatible and
 opening a database created in one mode from the other raises ``ValueError``.
+
+``Rendezvous.resilient(control, members, volumes)`` is a separate three-volume
+fault-tolerant results store: a SQLite control database in its own directory
+coordinates three dedicated payload directories.  Bodies are erasure-coded
+(any two volumes reassemble a block), a single vanished volume never blocks
+published reads or new commits, and an online, kill-resumable ``repair``
+rebuilds a replaced empty volume.  It does not use the single-file on-disk
+format and is reached only through the :meth:`Rendezvous.resilient` factory.
 """
 import json
 import os
@@ -54,6 +62,16 @@ NOT_PREPARED = 'not_prepared'
 TARGET_UNAVAILABLE = 'target_unavailable'
 
 _COPY_BATCH = 8
+
+# Three-volume resilient mode.
+REPAIRED = 'repaired'
+UNAVAILABLE = 'unavailable'
+MAX_SEAT_BYTES = 128
+MI = 1024 * 1024
+
+
+class ResultUnavailable(Exception):
+    """A published block cannot currently be reassembled from the volumes."""
 
 _RESULTS_DDL = (
     'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
@@ -501,6 +519,19 @@ class Rendezvous:
         unchanged for every database that is never passed here.
         """
         return _retaining_factory(path, members, consumers)
+
+    @classmethod
+    def resilient(cls, control, members, volumes):
+        """Open (or reopen) the three-volume fault-tolerant results store.
+
+        *control* is the SQLite control database inside its own dedicated
+        directory.  *volumes* are three dedicated, mutually non-containing
+        payload directories in a fixed order.  The first creation requires
+        all three volumes to be empty; later reopenings use the same control
+        database, the same seats and the same ordered volume paths, and the
+        volume directories may be missing.
+        """
+        return _resilient_factory(control, members, volumes)
 
 
 class RetainedRendezvous(Rendezvous):
@@ -1435,3 +1466,997 @@ def _routed_factory(control, members, source=None):
     # WAL lets a parked read/upload stream coexist with concurrent writers.
     _enable_wal(active_path)
     return RoutedRendezvous(control_path, members)
+
+
+# ------------------------------------------------------------- resilient mode
+_RESILIENT_DDL = (
+    'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS seats (name TEXT PRIMARY KEY)',
+    'CREATE TABLE IF NOT EXISTS generations ('
+    '  member TEXT PRIMARY KEY REFERENCES seats(name),'
+    '  gen INTEGER NOT NULL DEFAULT 0 CHECK (gen BETWEEN 0 AND 9223372036854775807))',
+    'CREATE TABLE IF NOT EXISTS rounds ('
+    '  id INTEGER PRIMARY KEY CHECK (id=1),'
+    '  phase INTEGER NOT NULL CHECK (phase BETWEEN 0 AND 64),'
+    '  started INTEGER NOT NULL DEFAULT 0 CHECK (started IN (0,1)))',
+    'CREATE TABLE IF NOT EXISTS arrivals ('
+    '  phase INTEGER NOT NULL, member TEXT NOT NULL, gen INTEGER NOT NULL,'
+    '  PRIMARY KEY (phase, member))',
+    'CREATE TABLE IF NOT EXISTS results ('
+    '  phase INTEGER NOT NULL, member TEXT NOT NULL,'
+    '  gen INTEGER NOT NULL, nchunks INTEGER NOT NULL, nbytes INTEGER NOT NULL,'
+    "  layout TEXT NOT NULL DEFAULT 'split', PRIMARY KEY (phase, member))",
+    'CREATE TABLE IF NOT EXISTS uploads ('
+    '  id INTEGER PRIMARY KEY AUTOINCREMENT,'
+    '  phase INTEGER NOT NULL, member TEXT NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS volume_state ('
+    '  vol INTEGER PRIMARY KEY CHECK (vol BETWEEN 0 AND 2), state TEXT NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS repair ('
+    '  vol INTEGER PRIMARY KEY, phase INTEGER NOT NULL,'
+    '  member TEXT NOT NULL, pid INTEGER NOT NULL)',
+)
+
+_SPLIT = 'split'
+_REPAIR_STATE = 'repair'
+_HEALTHY_STATE = 'healthy'
+_DEAD_STATE = 'dead'
+_SHARD_HEADER = 4          # big-endian original chunk length
+_FINALIZE_TRIES = 4
+
+
+def _encode_shards(chunk):
+    """Split one chunk into two equal shards plus their XOR parity shard."""
+    n = len(chunk)
+    half = (n + 1) // 2
+    s0 = chunk[:half]
+    s1 = chunk[half:]
+    if len(s1) < half:                      # odd length: pad the second shard
+        s1 = s1 + b'\x00'
+    parity = bytes(a ^ b for a, b in zip(s0, s1))
+    header = n.to_bytes(_SHARD_HEADER, 'big')
+    return header + s0, header + s1, header + parity
+
+
+def _reconstruct(available):
+    """Reassemble a chunk from any two of the three header-prefixed shards."""
+    by_index = {}
+    for index, blob in available:
+        # A valid shard is at least the header itself (an empty chunk yields
+        # header-only shards), so reject only strictly shorter blobs.
+        if (blob is None or len(blob) < _SHARD_HEADER
+                or index not in (0, 1, 2) or index in by_index):
+            continue
+        by_index[index] = blob
+    if len(by_index) < 2:
+        return None
+    n = int.from_bytes(by_index[next(iter(by_index))][:_SHARD_HEADER], 'big')
+    if n == 0:
+        return b''
+    half = (n + 1) // 2
+    try:
+        if 0 in by_index and 1 in by_index:
+            s0 = by_index[0][_SHARD_HEADER:]
+            s1 = by_index[1][_SHARD_HEADER:]
+        elif 0 in by_index and 2 in by_index:
+            s0 = by_index[0][_SHARD_HEADER:]
+            p = by_index[2][_SHARD_HEADER:]
+            if len(s0) != len(p):
+                return None
+            s1 = bytes(a ^ b for a, b in zip(s0, p))
+        else:
+            s1 = by_index[1][_SHARD_HEADER:]
+            p = by_index[2][_SHARD_HEADER:]
+            if len(s1) != len(p):
+                return None
+            s0 = bytes(a ^ b for a, b in zip(s1, p))
+        if len(s0) != half or len(s1) < n - half:
+            return None
+        return s0 + s1[:n - half]
+    except (ValueError, IndexError):
+        return None
+
+
+def _is_within(child, parent):
+    try:
+        return os.path.commonpath([child, parent]) == parent
+    except ValueError:
+        return False
+
+
+def _fsync_dir(path):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _rmtree_quiet(path):
+    import shutil
+    try:
+        shutil.rmtree(path)
+    except OSError:
+        pass
+
+
+def _unlink_quiet(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+class ResilientRendezvous:
+    """Three-volume results rendezvous tolerating any single volume loss.
+
+    Payload layout per result row: ``split`` keeps one header-prefixed shard
+    per volume (two data shards plus XOR parity, any two reassemble the block);
+    ``mirror:a:b`` rows, written while a volume is missing, keep a verbatim
+    copy on each of the two survivors.  The control database holds all
+    coordination and location metadata; payload files live only in the three
+    dedicated volume directories.
+    """
+
+    def __init__(self, control_path, members, volume_paths, creating):
+        self.results_mode = True
+        self.control_path = control_path
+        self.volume_paths = tuple(volume_paths)
+        members = tuple(members)
+        if (not members or any(not isinstance(member, str) or not member
+                               for member in members)
+                or len(set(members)) != len(members)):
+            raise ValueError('expected distinct nonempty member names')
+        if not 1 <= len(members) <= MAX_SEATS:
+            raise ValueError('results mode supports between 1 and 16 seats')
+        if any(len(member.encode('utf-8')) > MAX_SEAT_BYTES for member in members):
+            raise ValueError('seat names are at most 128 UTF-8 bytes')
+        self.members = frozenset(members)
+        self._local = threading.local()
+        self._tag = os.getpid()
+        conn = self._new_control()
+        try:
+            for statement in _RESILIENT_DDL:
+                conn.execute(statement)
+            if creating:
+                conn.execute('BEGIN IMMEDIATE')
+                try:
+                    if conn.execute("SELECT 1 FROM meta WHERE key='mode'").fetchone():
+                        raise ValueError('control database already exists')
+                    conn.execute(
+                        "INSERT INTO meta(key, value) VALUES ('mode', 'resilient')")
+                    conn.execute(
+                        "INSERT INTO meta(key, value) VALUES ('members', ?)",
+                        (json.dumps(sorted(members)),))
+                    conn.execute(
+                        "INSERT INTO meta(key, value) VALUES ('volumes', ?)",
+                        (json.dumps(self.volume_paths),))
+                    conn.executemany(
+                        'INSERT INTO seats(name) VALUES (?)', ((m,) for m in members))
+                    conn.executemany(
+                        'INSERT INTO generations(member, gen) VALUES (?, 0)',
+                        ((m,) for m in members))
+                    conn.execute(
+                        'INSERT INTO rounds(id, phase, started) VALUES (1, 0, 0)')
+                    conn.executemany(
+                        'INSERT INTO volume_state(vol, state) VALUES (?, ?)',
+                        ((i, _HEALTHY_STATE) for i in range(3)))
+                    conn.execute('COMMIT')
+                except Exception:
+                    conn.execute('ROLLBACK')
+                    raise
+            else:
+                row = conn.execute(
+                    "SELECT value FROM meta WHERE key='mode'").fetchone()
+                if row is None or row[0] != 'resilient':
+                    raise ValueError('control database is not a resilient store')
+                stored_members = conn.execute(
+                    "SELECT value FROM meta WHERE key='members'").fetchone()
+                if stored_members is None or frozenset(
+                        json.loads(stored_members[0])) != self.members:
+                    raise ValueError('membership differs from the stored cohort')
+                stored_volumes = conn.execute(
+                    "SELECT value FROM meta WHERE key='volumes'").fetchone()
+                if (stored_volumes is None
+                        or tuple(json.loads(stored_volumes[0]))
+                        != self.volume_paths):
+                    raise ValueError(
+                        'volume paths must match the stored ordered set on reopen')
+                seats = frozenset(name for name, in conn.execute(
+                    'SELECT name FROM seats'))
+                if seats != self.members:
+                    raise ValueError('membership differs from the stored cohort')
+                for i in range(3):
+                    conn.execute(
+                        'INSERT OR IGNORE INTO volume_state(vol, state) '
+                        'VALUES (?, ?)', (i, _HEALTHY_STATE))
+                # Reconcile stored state with the filesystem on every open.
+                for i in range(3):
+                    row = conn.execute(
+                        'SELECT state FROM volume_state WHERE vol=?',
+                        (i,)).fetchone()
+                    current = row[0] if row is not None else _HEALTHY_STATE
+                    if not os.path.isdir(self.volume_paths[i]):
+                        # A healthy entry whose directory vanished is dead
+                        # until an explicit repair rebuilds it.
+                        if current == _HEALTHY_STATE:
+                            conn.execute(
+                                "UPDATE volume_state SET state=? WHERE vol=?",
+                                (_DEAD_STATE, i))
+                    elif current != _HEALTHY_STATE:
+                        # A temporarily detached volume whose full payload has
+                        # returned is healthy again.  An empty replacement
+                        # directory (permanent loss awaiting repair) has no
+                        # payload and stays non-healthy.
+                        if self._volume_is_complete(conn, i):
+                            conn.execute(
+                                "UPDATE volume_state SET state=? WHERE vol=?",
+                                (_HEALTHY_STATE, i))
+                            conn.execute('DELETE FROM repair WHERE vol=?', (i,))
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------ connections
+    def _new_control(self):
+        # Rollback journaling (no WAL): an idle control directory holds only
+        # the single database file, and synchronous=FULL makes every metadata
+        # commit durable before the matching payload writes are trusted.
+        conn = sqlite3.connect(self.control_path, timeout=30,
+                               isolation_level=None)
+        conn.execute('PRAGMA busy_timeout = 30000')
+        conn.execute('PRAGMA synchronous=FULL')
+        return conn
+
+    def _control(self):
+        conn = getattr(self._local, 'control', None)
+        if conn is None:
+            conn = self._new_control()
+            self._local.control = conn
+        return conn
+
+    @contextmanager
+    def _tx(self, write=False):
+        conn = self._control()
+        conn.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+        try:
+            yield conn
+        except Exception:
+            conn.execute('ROLLBACK')
+            raise
+        else:
+            conn.execute('COMMIT')
+
+    # ------------------------------------------------------------- validation
+    def _check_member(self, member):
+        if not isinstance(member, str) or not member or member not in self.members:
+            raise ValueError('invalid member')
+
+    @staticmethod
+    def _check_phase(phase):
+        if not _is_real_int(phase) or not 0 <= phase <= MAX_PHASE:
+            raise ValueError('phase must be an integer in 0..63')
+
+    @staticmethod
+    def _check_generation(gen):
+        if not _is_real_int(gen) or not 0 <= gen <= MAX_GENERATION:
+            raise ValueError('generation must be an integer in 0..2^63-1')
+
+    # ------------------------------------------------------------ volume state
+    def _present_volumes(self):
+        return tuple(i for i in range(3) if os.path.isdir(self.volume_paths[i]))
+
+    def _dead_volumes(self, conn):
+        return frozenset(vol for vol, state in conn.execute(
+            'SELECT vol, state FROM volume_state '
+            "WHERE state != '%s'" % _HEALTHY_STATE))
+
+    def _sync_volume_states(self, conn):
+        """Observe reality: a healthy entry whose directory vanished is dead."""
+        for vol in range(3):
+            if not os.path.isdir(self.volume_paths[vol]):
+                self._mark_dead(conn, vol)
+
+    def _alive_volumes(self, conn):
+        self._sync_volume_states(conn)
+        dead = self._dead_volumes(conn)
+        return tuple(i for i in range(3)
+                     if i not in dead and os.path.isdir(self.volume_paths[i]))
+
+    def _mark_dead(self, conn, vol):
+        conn.execute(
+            "UPDATE volume_state SET state=? WHERE vol=? AND state=?",
+            (_DEAD_STATE, vol, _HEALTHY_STATE))
+
+    # --------------------------------------------------------------- file layout
+    def _member_token(self, member):
+        return 'm_' + member.encode('utf-8').hex()
+
+    def _canon_dir(self, vol, member, phase):
+        return os.path.join(self.volume_paths[vol], 'p',
+                            self._member_token(member), str(phase))
+
+    def _split_path(self, vol, member, phase, seq):
+        return os.path.join(self._canon_dir(vol, member, phase),
+                            's%d.split' % seq)
+
+    def _full_path(self, vol, member, phase, seq):
+        return os.path.join(self._canon_dir(vol, member, phase),
+                            's%d.full' % seq)
+
+    def _stage_dir(self, vol, upload_id):
+        return os.path.join(self.volume_paths[vol], 't', 'u%d' % upload_id)
+
+    def _stage_split_path(self, vol, upload_id, seq):
+        return os.path.join(self._stage_dir(vol, upload_id),
+                            's%d.v%d.split' % (seq, vol))
+
+    def _stage_full_path(self, vol, upload_id, seq):
+        return os.path.join(self._stage_dir(vol, upload_id),
+                            's%d.v%d.full' % (seq, vol))
+
+    def _atomic_write(self, path, data):
+        directory = os.path.dirname(path)
+        os.makedirs(directory, exist_ok=True)
+        tmp = os.path.join(directory,
+                           '.tmp-%d-%d' % (self._tag, threading.get_ident()))
+        with open(tmp, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        _fsync_dir(directory)
+
+    def _write_volumes(self, writes):
+        """Write every (vol, path, data) pair; return volumes that vanished."""
+        lost = set()
+        for vol, path, data in writes:
+            try:
+                self._atomic_write(path, data)
+            except OSError:
+                if not os.path.isdir(self.volume_paths[vol]):
+                    lost.add(vol)
+                else:
+                    raise
+        return lost
+
+    def _purge_attempt_artifacts(self, conn, member, phase):
+        """Remove staging and orphan canonical files for one seat/phase."""
+        ids = [row[0] for row in conn.execute(
+            'SELECT id FROM uploads WHERE phase=? AND member=?',
+            (phase, member))]
+        conn.execute('DELETE FROM uploads WHERE phase=? AND member=?',
+                     (phase, member))
+        for vol in self._present_volumes():
+            for upload_id in ids:
+                _rmtree_quiet(self._stage_dir(vol, upload_id))
+            _rmtree_quiet(self._canon_dir(vol, member, phase))
+
+    # ------------------------------------------------------------- coordinator
+    def state(self):
+        with self._tx() as conn:
+            phase = conn.execute(
+                'SELECT phase FROM rounds WHERE id=1').fetchone()[0]
+            arrived = tuple(m for m, in conn.execute(
+                'SELECT member FROM arrivals WHERE phase=? ORDER BY member',
+                (phase,)))
+            return phase, arrived
+
+    def replace(self, member, gen):
+        """Compare ``gen`` with the member's current generation, bump and return it."""
+        self._check_member(member)
+        self._check_generation(gen)
+        with self._tx(True) as conn:
+            current = conn.execute(
+                'SELECT gen FROM generations WHERE member=?',
+                (member,)).fetchone()[0]
+            if gen != current:
+                return STALE
+            if current >= MAX_GENERATION:
+                raise ValueError('generation range exhausted')
+            new_gen = current + 1
+            conn.execute('UPDATE generations SET gen=? WHERE member=?',
+                         (new_gen, member))
+            current_phase = conn.execute(
+                'SELECT phase FROM rounds WHERE id=1').fetchone()[0]
+            committed = conn.execute(
+                'SELECT 1 FROM results WHERE phase=? AND member=?',
+                (current_phase, member)).fetchone()
+            if not committed:
+                # The lost seat's old arrival and any partial upload are void.
+                conn.execute(
+                    'DELETE FROM arrivals WHERE phase=? AND member=?',
+                    (current_phase, member))
+                self._purge_attempt_artifacts(conn, member, current_phase)
+            return new_gen
+
+    def arrive(self, member, phase, gen):
+        self._check_member(member)
+        self._check_phase(phase)
+        self._check_generation(gen)
+        with self._tx(True) as conn:
+            current_phase, started = conn.execute(
+                'SELECT phase, started FROM rounds WHERE id=1').fetchone()
+            current_gen = conn.execute(
+                'SELECT gen FROM generations WHERE member=?',
+                (member,)).fetchone()[0]
+            # Stale generations win over every phase rule, including replays
+            # of phases that have already ended.
+            if gen != current_gen:
+                return STALE
+            if phase < current_phase:
+                return RELEASED
+            if phase > current_phase:
+                raise ValueError('phase is not open')
+            conn.execute(
+                'INSERT INTO arrivals(phase, member, gen) VALUES (?, ?, ?) '
+                'ON CONFLICT(phase, member) DO UPDATE SET gen=excluded.gen',
+                (phase, member, gen))
+            count = conn.execute(
+                'SELECT COUNT(*) FROM arrivals WHERE phase=?',
+                (phase,)).fetchone()[0]
+            if count >= len(self.members):
+                # Once a phase has started it never withdraws; a replacement
+                # seat filling the gap makes the rendezvous release again.
+                conn.execute('UPDATE rounds SET started=1 WHERE id=1')
+                return RELEASED
+            return WAITING
+
+    def _precheck(self, conn, member, phase, gen):
+        current_phase, started = conn.execute(
+            'SELECT phase, started FROM rounds WHERE id=1').fetchone()
+        current_gen = conn.execute(
+            'SELECT gen FROM generations WHERE member=?', (member,)).fetchone()[0]
+        if gen != current_gen:
+            return STALE
+        if phase > current_phase:
+            raise ValueError('phase is not open')
+        if conn.execute('SELECT 1 FROM results WHERE phase=? AND member=?',
+                        (phase, member)).fetchone() is not None:
+            # Same seat/phase retry keeps the original committed result.
+            return COMMITTED
+        if phase < current_phase:
+            return NOT_READY
+        if not started or conn.execute(
+                'SELECT 1 FROM arrivals WHERE phase=? AND member=?',
+                (phase, member)).fetchone() is None:
+            return NOT_READY
+        return 'open'
+
+    # ------------------------------------------------------------------ finish
+    def finish(self, member, phase, gen, chunks):
+        """Stream a pausable byte-chunk iterator and commit the seat's result."""
+        self._check_member(member)
+        self._check_phase(phase)
+        self._check_generation(gen)
+        try:
+            iterator = iter(chunks)
+        except TypeError as exc:
+            raise ValueError('chunks must be an iterable of bytes') from exc
+
+        with self._tx() as conn:
+            decision = self._precheck(conn, member, phase, gen)
+        if decision != 'open':
+            return decision
+        with self._tx(True) as conn:
+            if len(self._alive_volumes(conn)) < 2:
+                return UNAVAILABLE
+            self._purge_attempt_artifacts(conn, member, phase)
+            upload_id = conn.execute(
+                'INSERT INTO uploads(phase, member) VALUES (?, ?)',
+                (phase, member)).lastrowid
+
+        # Mirror mode once any single volume is gone: every degraded-era chunk
+        # exists verbatim on both survivors, so losing another volume keeps
+        # the new result fully readable from the lone remaining one.
+        mirrored = False
+        degraded_skip = False
+        count = 0
+        total = 0
+        try:
+            for chunk in iterator:
+                if not isinstance(chunk, (bytes, bytearray, memoryview)):
+                    raise ValueError('every chunk must be bytes-like')
+                if len(chunk) > CHUNK_LIMIT:
+                    raise ValueError('each chunk is at most 256 KiB')
+                count += 1
+                if count > MAX_CHUNKS:
+                    raise ValueError('at most 512 chunks per seat')
+                data = bytes(chunk)
+                total += len(data)
+                if total > TOTAL_LIMIT:
+                    raise ValueError('result exceeds the 32 MiB total limit')
+                with self._tx(True) as conn:
+                    alive = self._alive_volumes(conn)
+                    if len(alive) < 2:
+                        # Keep draining the non-replayable iterator; the
+                        # finalize below returns unavailable without writing.
+                        degraded_skip = True
+                        continue
+                    if not mirrored and len(alive) == 3:
+                        shards = _encode_shards(data)
+                        lost = self._write_volumes([
+                            (vol, self._stage_split_path(vol, upload_id, count - 1),
+                             shards[slot])
+                            for slot, vol in enumerate(alive)])
+                        if lost:
+                            for vol in lost:
+                                self._mark_dead(conn, vol)
+                            mirrored = True
+                    else:
+                        mirrored = True
+                        lost = self._write_volumes([
+                            (vol, self._stage_full_path(vol, upload_id, count - 1),
+                             data) for vol in alive])
+                        if lost:
+                            for vol in lost:
+                                self._mark_dead(conn, vol)
+        except BaseException:
+            self._abort_attempt(upload_id)
+            raise
+
+        try:
+            return self._finalize(member, phase, gen, upload_id, count, total,
+                                  degraded_skip)
+        finally:
+            self._discard_staging(upload_id)
+
+    def _abort_attempt(self, upload_id):
+        try:
+            with self._tx(True) as conn:
+                conn.execute('DELETE FROM uploads WHERE id=?', (upload_id,))
+        except sqlite3.Error:
+            pass
+        self._discard_staging(upload_id)
+
+    def _discard_staging(self, upload_id):
+        for vol in self._present_volumes():
+            _rmtree_quiet(self._stage_dir(vol, upload_id))
+
+    def _read_file(self, path):
+        try:
+            with open(path, 'rb') as handle:
+                return handle.read()
+        except OSError:
+            return None
+
+    def _load_chunk(self, upload_id, seq, alive):
+        """Recover one streamed chunk from whatever staging survived."""
+        fulls = []
+        shards = []
+        for vol in alive:
+            blob = self._read_file(
+                self._stage_full_path(vol, upload_id, seq))
+            if blob is not None:
+                fulls.append(blob)
+                continue
+            blob = self._read_file(
+                self._stage_split_path(vol, upload_id, seq))
+            if blob is not None:
+                shards.append((vol, blob))
+        if fulls:
+            return fulls[0]
+        return _reconstruct(shards)
+
+    def _finalize(self, member, phase, gen, upload_id, count, total,
+                  degraded_skip):
+        if degraded_skip:
+            with self._tx(True) as conn:
+                conn.execute('DELETE FROM uploads WHERE id=?', (upload_id,))
+            return UNAVAILABLE
+        last_error = None
+        for _ in range(_FINALIZE_TRIES):
+            with self._tx(True) as conn:
+                decision = self._precheck(conn, member, phase, gen)
+                if decision != 'open':
+                    conn.execute('DELETE FROM uploads WHERE id=?', (upload_id,))
+                    return decision
+                alive = self._alive_volumes(conn)
+                if len(alive) < 2:
+                    conn.execute('DELETE FROM uploads WHERE id=?', (upload_id,))
+                    return UNAVAILABLE
+                try:
+                    if len(alive) == 3:
+                        layout = _SPLIT
+                        for seq in range(count):
+                            chunk = self._load_chunk(upload_id, seq, alive)
+                            if chunk is None:
+                                raise OSError('staging shards missing')
+                            shards = _encode_shards(chunk)
+                            for slot, vol in enumerate(alive):
+                                self._atomic_write(
+                                    self._split_path(vol, member, phase, seq),
+                                    shards[slot])
+                    else:
+                        layout = 'mirror:%d:%d' % (alive[0], alive[1])
+                        for seq in range(count):
+                            chunk = self._load_chunk(upload_id, seq, alive)
+                            if chunk is None:
+                                raise OSError('staging chunks missing')
+                            for vol in alive:
+                                self._atomic_write(
+                                    self._full_path(vol, member, phase, seq),
+                                    chunk)
+                except OSError as exc:
+                    last_error = exc
+                    # A volume vanished between the liveness check and the
+                    # writes: record it and retry the whole finalize while at
+                    # least two volumes remain.
+                    for vol in range(3):
+                        if not os.path.isdir(self.volume_paths[vol]):
+                            self._mark_dead(conn, vol)
+                    continue
+                conn.execute(
+                    'INSERT INTO results(phase, member, gen, nchunks, nbytes, '
+                    'layout) VALUES (?, ?, ?, ?, ?, ?)',
+                    (phase, member, gen, count, total, layout))
+                conn.execute('DELETE FROM uploads WHERE id=?', (upload_id,))
+                committed_count = conn.execute(
+                    'SELECT COUNT(*) FROM results WHERE phase=?',
+                    (phase,)).fetchone()[0]
+                if committed_count >= len(self.members):
+                    conn.execute(
+                        'UPDATE rounds SET phase=phase+1, started=0 '
+                        'WHERE id=1 AND phase=?', (phase,))
+                return COMMITTED
+        raise ResultUnavailable('commit could not be placed on two volumes') \
+            if last_error is not None else UNAVAILABLE
+
+    # -------------------------------------------------------------------- read
+    def read(self, member, phase):
+        """Return a streaming chunk iterator for a published seat result.
+
+        Returns ``not_published`` while the phase has not completed.  A block
+        that the surviving volumes cannot reassemble raises
+        :class:`ResultUnavailable`; reopening the read after repair retries.
+        """
+        self._check_member(member)
+        self._check_phase(phase)
+        with self._tx() as conn:
+            current_phase = conn.execute(
+                'SELECT phase FROM rounds WHERE id=1').fetchone()[0]
+            row = conn.execute(
+                'SELECT nchunks FROM results WHERE phase=? AND member=?',
+                (phase, member)).fetchone()
+        if row is None or phase >= current_phase:
+            return NOT_PUBLISHED
+        nchunks = row[0]
+        return self._iter_result(member, phase, nchunks)
+
+    def _iter_result(self, member, phase, nchunks):
+        # A dedicated connection: the stream may park for a long time while
+        # other processes keep writing, and it must survive volume failures
+        # (or a repair flip) discovered block by block rather than up front.
+        conn = self._new_control()
+        try:
+            for seq in range(nchunks):
+                row = conn.execute(
+                    'SELECT layout FROM results WHERE phase=? AND member=?',
+                    (phase, member)).fetchone()
+                layout = row[0] if row is not None else _SPLIT
+                present = self._present_volumes()
+                chunk = self._read_block(member, phase, seq, layout, present)
+                if chunk is None:
+                    # The layout may have flipped to split underneath a stream
+                    # parked across a repair.
+                    chunk = self._read_block(
+                        member, phase, seq,
+                        _SPLIT if layout != _SPLIT else 'mirror:0:1', present)
+                if chunk is None:
+                    raise ResultUnavailable(
+                        'phase %d seat %r block %d is not recoverable'
+                        % (phase, member, seq))
+                yield chunk
+        finally:
+            conn.close()
+
+    def _read_block(self, member, phase, seq, layout, present):
+        if layout == _SPLIT:
+            shards = []
+            for vol in present:
+                blob = self._read_file(
+                    self._split_path(vol, member, phase, seq))
+                if blob is not None:
+                    shards.append((vol, blob))
+            chunk = _reconstruct(shards)
+            if chunk is not None:
+                return chunk
+            # Fall back to mirror copies not yet reclaimed by a repair.
+            for vol in present:
+                blob = self._read_file(
+                    self._full_path(vol, member, phase, seq))
+                if blob is not None:
+                    return blob
+            return None
+        for vol in present:
+            blob = self._read_file(
+                self._full_path(vol, member, phase, seq))
+            if blob is not None:
+                return blob
+        shards = []
+        for vol in present:
+            blob = self._read_file(
+                self._split_path(vol, member, phase, seq))
+            if blob is not None:
+                shards.append((vol, blob))
+        return _reconstruct(shards)
+
+    # ------------------------------------------------------------------ repair
+    def repair(self, volume, *, on_progress=None):
+        """Rebuild one missing volume from the other two, online and resumably.
+
+        Business reads and commits continue throughout.  A killed repair may
+        be retried on the same target; progress is tracked in the control
+        database.  Returns ``repaired`` once every committed result again
+        tolerates the loss of any single volume.
+        """
+        target = os.path.realpath(os.fspath(volume))
+        if target not in self.volume_paths:
+            raise ValueError('repair target must be one of the configured volumes')
+        idx = self.volume_paths.index(target)
+        with self._tx(True) as conn:
+            self._sync_volume_states(conn)
+            state = conn.execute(
+                'SELECT state FROM volume_state WHERE vol=?',
+                (idx,)).fetchone()[0]
+            result_count = conn.execute(
+                'SELECT COUNT(*) FROM results').fetchone()[0]
+            if not os.path.isdir(target):
+                raise ValueError(
+                    'repair target directory does not exist; create an empty '
+                    'directory at the original path first')
+            # A healthy marker is trusted only when the directory really
+            # carries the published payload.  An empty replacement directory
+            # at the same path is a rebuilt volume that still needs its bytes.
+            has_payload = self._volume_has_payload(idx)
+            if state == _HEALTHY_STATE and (has_payload or not result_count):
+                return REPAIRED
+            if state == _HEALTHY_STATE:
+                # The marker was stale (no handle observed the disappearance);
+                # treat the empty replacement as a dead volume to rebuild.
+                state = _DEAD_STATE
+            if state == _DEAD_STATE:
+                # A dead volume that reappears is not trusted; only its staging
+                # area is discarded.  Canonical payload files are reconciled by
+                # the idempotent repair passes (existing correct shards are
+                # kept, missing ones rebuilt from the other two volumes).
+                _rmtree_quiet(os.path.join(target, 't'))
+            conn.execute(
+                'INSERT OR REPLACE INTO repair(vol, phase, member, pid) '
+                'VALUES (?, -1, ?, ?)', (idx, '', os.getpid()))
+            conn.execute(
+                "UPDATE volume_state SET state=? WHERE vol=?",
+                (_REPAIR_STATE, idx))
+            estimated = conn.execute(
+                "SELECT COALESCE(SUM(nbytes), 0) FROM results "
+                "WHERE layout != ?", (_SPLIT,)).fetchone()[0]
+        os.makedirs(os.path.join(target, 'p'), exist_ok=True)
+        os.makedirs(os.path.join(target, 't'), exist_ok=True)
+        self._cleanup_tempfiles(idx)
+
+        # The callback may be omitted when the target needs less than 2 MiB.
+        callback_allowed = estimated >= 2 * MI
+        callback_fired = False
+        written = 0
+        while True:
+            # Pass 1: degraded-era mirror rows -> split shards on the target,
+            # one durable row flip at a time so a killed repair never loses
+            # its place and concurrent commits keep landing meanwhile.
+            with self._tx() as conn:
+                mirror_rows = conn.execute(
+                    'SELECT phase, member, nchunks FROM results '
+                    "WHERE layout != ? ORDER BY phase, member",
+                    (_SPLIT,)).fetchall()
+            for phase, member, nchunks in mirror_rows:
+                written += self._repair_mirror_row(idx, member, phase, nchunks)
+                if (on_progress is not None and callback_allowed
+                        and not callback_fired and written >= MI):
+                    with self._tx() as conn:
+                        more_mirror = conn.execute(
+                            'SELECT COUNT(*) FROM results WHERE layout != ?',
+                            (_SPLIT,)).fetchone()[0]
+                    if more_mirror:
+                        callback_fired = True
+                        on_progress()
+
+            # Pass 2: every published row must carry its target shard.  The
+            # layout is re-read per row because a degraded commit landing while
+            # this repair runs inserts a mirror row that still has to be
+            # flipped; dispatch on the current layout rather than a snapshot.
+            with self._tx() as conn:
+                all_rows = conn.execute(
+                    'SELECT phase, member, nchunks, layout FROM results '
+                    'ORDER BY phase, member').fetchall()
+            for phase, member, nchunks, layout in all_rows:
+                if layout == _SPLIT:
+                    written += self._repair_split_row(
+                        idx, member, phase, nchunks)
+                else:
+                    written += self._repair_mirror_row(
+                        idx, member, phase, nchunks)
+
+            # Pass 3: the healthy flip shares one write transaction with the
+            # final check, so no commit can slip in between the verification
+            # and the state change.
+            with self._tx(True) as conn:
+                if not os.path.isdir(target):
+                    raise ResultUnavailable(
+                        'repair target vanished before completion')
+                remaining = conn.execute(
+                    'SELECT COUNT(*) FROM results WHERE layout != ?',
+                    (_SPLIT,)).fetchone()[0]
+                if remaining:
+                    # New mirror rows arrived late (another volume failed);
+                    # another repair pass is required first.
+                    continue
+                conn.execute(
+                    "UPDATE volume_state SET state=? WHERE vol=?",
+                    (_HEALTHY_STATE, idx))
+                conn.execute('DELETE FROM repair WHERE vol=?', (idx,))
+            self._cleanup_tempfiles(idx)
+            return REPAIRED
+
+    def _cleanup_tempfiles(self, idx):
+        base = self.volume_paths[idx]
+        if not os.path.isdir(base):
+            return
+        for root, _dirs, files in os.walk(base):
+            for name in files:
+                if name.startswith('.tmp-'):
+                    _unlink_quiet(os.path.join(root, name))
+
+    def _volume_has_payload(self, idx):
+        """True when the volume directory holds any canonical payload file."""
+        base = os.path.join(self.volume_paths[idx], 'p')
+        if not os.path.isdir(base):
+            return False
+        for root, _dirs, files in os.walk(base):
+            for name in files:
+                if name.endswith(('.split', '.full')):
+                    return True
+        return False
+
+    def _volume_is_complete(self, conn, idx):
+        """True when every published row's files for *idx* are all present."""
+        if not os.path.isdir(self.volume_paths[idx]):
+            return False
+        rows = conn.execute(
+            'SELECT phase, member, nchunks, layout FROM results'
+        ).fetchall()
+        if not rows:
+            # No published payload yet: an empty but present volume is fine.
+            return True
+        for phase, member, nchunks, layout in rows:
+            for seq in range(nchunks):
+                if layout == _SPLIT:
+                    if not os.path.isfile(
+                            self._split_path(idx, member, phase, seq)):
+                        return False
+                else:
+                    # Mirror rows only ever live on their two survivor volumes;
+                    # a third volume legitimately holds no copy of them.
+                    survivors = self._mirror_volumes(layout)
+                    if idx in survivors and not os.path.isfile(
+                            self._full_path(idx, member, phase, seq)):
+                        return False
+        return True
+
+    @staticmethod
+    def _mirror_volumes(layout):
+        try:
+            _, a, b = layout.split(':')
+            return int(a), int(b)
+        except (ValueError, AttributeError):
+            return ()
+
+    def _repair_mirror_row(self, idx, member, phase, nchunks):
+        """Flip one mirror row to split; return bytes newly written."""
+        written = 0
+        for seq in range(nchunks):
+            chunk = None
+            for vol in self._present_volumes():
+                if vol == idx:
+                    continue
+                blob = self._read_file(
+                    self._full_path(vol, member, phase, seq))
+                if blob is not None:
+                    chunk = blob
+                    break
+            if chunk is None:
+                # A previous killed repair may already have split shards.
+                chunk = self._read_block(
+                    member, phase, seq, _SPLIT,
+                    tuple(v for v in self._present_volumes() if v != idx))
+            if chunk is None:
+                raise ResultUnavailable(
+                    'no surviving copy of phase %d seat %r block %d'
+                    % (phase, member, seq))
+            shards = _encode_shards(chunk)
+            # Rebuild the split on every present volume first; the mirror
+            # copies below are reclaimed only afterwards, so a loss of any
+            # single volume during the flip never strands the row.
+            for vol in self._present_volumes():
+                path = self._split_path(vol, member, phase, seq)
+                if not os.path.isfile(path):
+                    self._atomic_write(path, shards[vol])
+                    if vol == idx:
+                        written += len(shards[vol])
+        with self._tx(True) as conn:
+            conn.execute(
+                'UPDATE results SET layout=? WHERE phase=? AND member=? '
+                "AND layout != ?", (_SPLIT, phase, member, _SPLIT))
+        # Reclaim every verbatim mirror copy of this now-split row; readers
+        # use the split layout once the control commit above is durable.
+        for vol in self._present_volumes():
+            for seq in range(nchunks):
+                _unlink_quiet(self._full_path(vol, member, phase, seq))
+        return written
+
+    def _repair_split_row(self, idx, member, phase, nchunks):
+        """Ensure the target shard exists; return bytes newly written."""
+        written = 0
+        for seq in range(nchunks):
+            target_split = self._split_path(idx, member, phase, seq)
+            if os.path.isfile(target_split):
+                continue
+            shards = []
+            for vol in self._present_volumes():
+                if vol == idx:
+                    continue
+                blob = self._read_file(
+                    self._split_path(vol, member, phase, seq))
+                if blob is not None:
+                    shards.append((vol, blob))
+            chunk = _reconstruct(shards)
+            if chunk is None:
+                raise ResultUnavailable(
+                    'cannot rebuild phase %d seat %r block %d'
+                    % (phase, member, seq))
+            encoded = _encode_shards(chunk)
+            self._atomic_write(target_split, encoded[idx])
+            written += len(encoded[idx])
+        # Split rows never need verbatim copies; remove any stragglers.
+        for vol in self._present_volumes():
+            for seq in range(nchunks):
+                _unlink_quiet(self._full_path(vol, member, phase, seq))
+        return written
+
+
+def _resilient_factory(control, members, volumes):
+    """Implementation behind :meth:`Rendezvous.resilient`."""
+    control_path = os.path.realpath(os.fspath(control))
+    volume_paths = tuple(os.path.realpath(os.fspath(v)) for v in volumes)
+    members = tuple(members)
+    if len(volume_paths) != 3:
+        raise ValueError('resilient mode requires exactly three volume paths')
+    if len(set(volume_paths)) != 3:
+        raise ValueError('volume paths must be distinct')
+    control_dir = os.path.dirname(control_path)
+    if not control_dir or not os.path.isdir(control_dir):
+        raise ValueError('control directory does not exist')
+    for path in volume_paths:
+        if not path or path == control_dir or path == control_path:
+            raise ValueError('volume directories must differ from the control '
+                             'directory')
+        if _is_within(path, control_dir) or _is_within(control_dir, path):
+            raise ValueError('control and volume directories must not contain '
+                             'one another')
+    for i in range(3):
+        for j in range(i + 1, 3):
+            if _is_within(volume_paths[i], volume_paths[j]) or _is_within(
+                    volume_paths[j], volume_paths[i]):
+                raise ValueError('volume directories must not contain one another')
+    creating = not os.path.exists(control_path)
+    if creating:
+        for path in volume_paths:
+            if not os.path.isdir(path):
+                raise ValueError('volume directory does not exist: %s' % path)
+            if os.listdir(path):
+                raise ValueError('volume directories must be empty on first '
+                                 'creation: %s' % path)
+    # On reopen the volume directories may be missing; only the control
+    # directory is required to keep serving in a degraded state.
+    return ResilientRendezvous(control_path, members, volume_paths, creating)
