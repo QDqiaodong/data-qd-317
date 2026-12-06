@@ -9,15 +9,24 @@ opening a database created in one mode from the other raises ``ValueError``.
 import json
 import os
 import sqlite3
+import stat
 import threading
 from contextlib import closing, contextmanager
 
 MAX_SEATS = 16
+MAX_CONSUMERS = 16
 MAX_PHASE = 63
 MAX_GENERATION = 2**63 - 1
 MAX_CHUNKS = 512
 CHUNK_LIMIT = 256 * 1024
 TOTAL_LIMIT = 32 * 1024 * 1024
+
+# Physical reclaim: delete at most this many chunk rows per committed batch so
+# the progress callback always observes a durable, lock-free database.
+_RECLAIM_BATCH_ROWS = 8
+_RECLAIM_MIN_NEW = 16 * 1024 * 1024   # newly retired bytes needed for a pause
+_RECLAIM_SHRINK = 4 * 1024 * 1024     # directory must shrink this much
+_RECLAIM_HEADROOM = 8 * 1024 * 1024   # ... while this much is still reclaimable
 
 STALE = 'stale'
 WAITING = 'waiting'
@@ -25,6 +34,18 @@ RELEASED = 'released'
 COMMITTED = 'committed'
 NOT_READY = 'not_ready'
 NOT_PUBLISHED = 'not_published'
+
+# Retained-history return markers.
+CLAIMED = 'claimed'
+RETIRED = 'retired'
+DONE = 'done'
+ACKED = 'acked'
+NO_CLAIM = 'no_claim'
+RECLAIMED = 'reclaimed'
+
+
+class HistoryRetired(Exception):
+    """Raised when an unclaimed direct read walks into retired history."""
 
 # Volume swap return markers.
 PREPARED = 'prepared'
@@ -63,6 +84,26 @@ _RESULTS_DDL = (
     '  upload_id INTEGER NOT NULL, seq INTEGER NOT NULL, data BLOB NOT NULL,'
     '  PRIMARY KEY (upload_id, seq))',
 )
+
+# Extra tables added when a results database is explicitly retained.  They are
+# absent from ordinary results databases, which keeps the original format and
+# behaviour untouched until ``Rendezvous.retaining`` is used.
+_RETENTION_DDL = (
+    'CREATE TABLE IF NOT EXISTS claims ('
+    '  consumer TEXT NOT NULL, phase INTEGER NOT NULL, member TEXT NOT NULL,'
+    '  acked INTEGER NOT NULL DEFAULT 0 CHECK (acked >= 0),'
+    '  PRIMARY KEY (consumer, phase, member))',
+)
+
+# A chunk row is deletable once its phase is retired and no surviving claim
+# still needs it (i.e. its seq is at or beyond the claim's next block).
+_DELETABLE_CHUNK = (
+    'SELECT c.rowid, length(c.data) FROM chunks c WHERE c.phase < ? AND NOT EXISTS ('
+    '  SELECT 1 FROM claims cl'
+    '  JOIN results r ON r.phase=cl.phase AND r.member=cl.member'
+    '  WHERE cl.phase=c.phase AND cl.member=c.member'
+    '    AND c.seq >= cl.acked AND c.seq < r.nchunks)'
+    ' LIMIT ?')
 
 
 def _is_real_int(value):
@@ -449,6 +490,305 @@ class Rendezvous:
         control pointer across volume swaps.
         """
         return _routed_factory(control, members, source)
+
+    @classmethod
+    def retaining(cls, path, members, consumers):
+        """Explicitly retain a results database for multi-process replay.
+
+        Returns a handle whose chunk storage may be reclaimed after history
+        retirement while already-claimed readers continue from their own
+        acknowledgement offsets.  The original results database format is
+        unchanged for every database that is never passed here.
+        """
+        return _retaining_factory(path, members, consumers)
+
+
+class RetainedRendezvous(Rendezvous):
+    """Results rendezvous with explicit consumer claims and history reclamation."""
+
+    def __init__(self, path, members, consumers):
+        self.path = os.fspath(path)
+        members = tuple(members)
+        if (not members or any(not isinstance(member, str) or not member for member in members)
+                or len(set(members)) != len(members)):
+            raise ValueError('expected distinct nonempty member names')
+        if not 1 <= len(members) <= MAX_SEATS:
+            raise ValueError('results mode supports between 1 and 16 seats')
+        consumers = tuple(consumers)
+        if (not consumers
+                or any(not isinstance(consumer, str) or not consumer for consumer in consumers)
+                or len(set(consumers)) != len(consumers)):
+            raise ValueError('expected 1..16 distinct nonempty consumer names')
+        if not 1 <= len(consumers) <= MAX_CONSUMERS:
+            raise ValueError('expected 1..16 distinct nonempty consumer names')
+        self.results_mode = True
+        self.members = frozenset(members)
+        self.consumers = frozenset(consumers)
+        self._dir = os.path.dirname(os.path.abspath(self.path))
+        stored_members = frozenset(members)
+        with self._db(True) as db:
+            tables = {row[0] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if 'meta' not in tables:
+                raise ValueError('database is not an existing results-mode database')
+            row = db.execute("SELECT value FROM meta WHERE key='mode'").fetchone()
+            if row is None or row[0] != 'results':
+                raise ValueError('database is not an existing results-mode database')
+            seats = frozenset(name for name, in db.execute('SELECT name FROM seats'))
+            if seats != stored_members:
+                raise ValueError('membership differs from the stored cohort')
+            consumers_row = db.execute(
+                "SELECT value FROM meta WHERE key='consumers'").fetchone()
+            if consumers_row is None:
+                # First retention records the roster for every later reopen.
+                db.execute(
+                    "INSERT INTO meta(key, value) VALUES ('consumers', ?)",
+                    (json.dumps(sorted(consumers)),))
+            elif frozenset(json.loads(consumers_row[0])) != self.consumers:
+                raise ValueError('consumer list differs from the retained cohort')
+            for statement in _RESULTS_DDL:
+                db.execute(statement)
+            for statement in _RETENTION_DDL:
+                db.execute(statement)
+        self._configure_vacuum()
+        # Publish a durable retirement floor on first retention.
+        with self._db(True) as db:
+            db.execute(
+                "INSERT OR IGNORE INTO meta(key, value) VALUES ('retired', '0')")
+
+    def _configure_vacuum(self):
+        """Make chunk deletes truncate the database file (real reclamation)."""
+        try:
+            conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+            try:
+                conn.execute('PRAGMA busy_timeout = 30000')
+                mode = conn.execute('PRAGMA auto_vacuum').fetchone()[0]
+                # DELETE journaling keeps a parked read cursor from pinning
+                # pages; it is idempotent when already in effect.  FULL
+                # auto-vacuum truncates committed frees immediately.
+                conn.execute('PRAGMA journal_mode=DELETE')
+                if mode != 1:
+                    conn.execute('PRAGMA auto_vacuum=FULL')
+                    conn.execute('VACUUM')
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            raise ValueError('database cannot be retained for reclamation')
+
+    # --------------------------------------------------------- retention data
+    def _retired_floor(self, db):
+        row = db.execute("SELECT value FROM meta WHERE key='retired'").fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def _check_consumer(self, consumer):
+        if (not isinstance(consumer, str) or not consumer
+                or consumer not in self.consumers):
+            raise ValueError('invalid consumer')
+
+    @staticmethod
+    def _check_seq(seq):
+        if not _is_real_int(seq) or not 0 <= seq < MAX_CHUNKS:
+            raise ValueError('seq must be an integer in 0..511')
+
+    @staticmethod
+    def _deletable(db, floor, start=0):
+        """Sum of deletable chunk bytes at or above *start* and below *floor*."""
+        return int(db.execute(
+            'SELECT COALESCE(SUM(length(c.data)), 0) FROM chunks c '
+            'WHERE c.phase >= ? AND c.phase < ? AND NOT EXISTS ('
+            '  SELECT 1 FROM claims cl'
+            '  JOIN results r ON r.phase=cl.phase AND r.member=cl.member'
+            '  WHERE cl.phase=c.phase AND cl.member=c.member'
+            '    AND c.seq >= cl.acked AND c.seq < r.nchunks)',
+            (start, floor)).fetchone()[0])
+
+    # ---------------------------------------------------------- replay API
+    def claim_replay(self, consumer, member, phase):
+        """Take (or reconfirm) this consumer's persistent claim on a result."""
+        self._check_member(member)
+        self._check_phase(phase)
+        self._check_consumer(consumer)
+        with self._db(True) as db:
+            current_phase = db.execute(
+                'SELECT phase FROM rounds WHERE id=1').fetchone()[0]
+            result = db.execute(
+                'SELECT 1 FROM results WHERE phase=? AND member=?',
+                (phase, member)).fetchone()
+            if result is None or phase >= current_phase:
+                return NOT_PUBLISHED
+            claimed = db.execute(
+                'SELECT 1 FROM claims WHERE consumer=? AND phase=? AND member=?',
+                (consumer, phase, member)).fetchone()
+            if claimed is not None:
+                # A replayed claim never resets the acknowledgement offset.
+                return CLAIMED
+            if phase < self._retired_floor(db):
+                return RETIRED
+            db.execute(
+                'INSERT INTO claims(consumer, phase, member, acked) '
+                'VALUES (?, ?, ?, 0)', (consumer, phase, member))
+            return CLAIMED
+
+    def next_replay(self, consumer, member, phase):
+        """Return ``(seq, data)`` for the claim's next unacknowledged block."""
+        self._check_member(member)
+        self._check_phase(phase)
+        self._check_consumer(consumer)
+        with self._db() as db:
+            claimed = db.execute(
+                'SELECT acked FROM claims WHERE consumer=? AND phase=? AND member=?',
+                (consumer, phase, member)).fetchone()
+            if claimed is None:
+                return NO_CLAIM
+            result = db.execute(
+                'SELECT nchunks FROM results WHERE phase=? AND member=?',
+                (phase, member)).fetchone()
+            if result is None:
+                return NO_CLAIM
+            seq = claimed[0]
+            if seq >= result[0]:
+                return DONE
+            row = db.execute(
+                'SELECT data FROM chunks WHERE phase=? AND member=? AND seq=?',
+                (phase, member, seq)).fetchone()
+        if row is None:
+            return DONE
+        return seq, bytes(row[0])
+
+    def ack_replay(self, consumer, member, phase, seq):
+        """Acknowledge a claimed block; already-passed blocks are idempotent."""
+        self._check_member(member)
+        self._check_phase(phase)
+        self._check_consumer(consumer)
+        self._check_seq(seq)
+        with self._db(True) as db:
+            claimed = db.execute(
+                'SELECT acked FROM claims WHERE consumer=? AND phase=? AND member=?',
+                (consumer, phase, member)).fetchone()
+            if claimed is None:
+                return NO_CLAIM
+            result = db.execute(
+                'SELECT nchunks FROM results WHERE phase=? AND member=?',
+                (phase, member)).fetchone()
+            if result is None:
+                return NO_CLAIM
+            if seq >= result[0] or seq > claimed[0]:
+                raise ValueError('seq does not name an unprocessed block')
+            acked = max(claimed[0], seq + 1)
+            db.execute(
+                'UPDATE claims SET acked=? '
+                'WHERE consumer=? AND phase=? AND member=?',
+                (acked, consumer, phase, member))
+            return ACKED
+
+    # --------------------------------------------------------- direct read
+    def read(self, member, phase):
+        self._check_member(member)
+        self._check_phase(phase)
+        with self._db() as db:
+            current_phase = db.execute(
+                'SELECT phase FROM rounds WHERE id=1').fetchone()[0]
+            result = db.execute(
+                'SELECT nchunks FROM results WHERE phase=? AND member=?',
+                (phase, member)).fetchone()
+            floor = self._retired_floor(db)
+        if result is None or phase >= current_phase:
+            return NOT_PUBLISHED
+        if phase < floor:
+            return RETIRED
+        return self._iter_retained(member, phase, result[0])
+
+    def _iter_retained(self, member, phase, nchunks):
+        conn = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        try:
+            conn.execute('PRAGMA busy_timeout = 10000')
+            if self._retired_floor(conn) > phase:
+                raise HistoryRetired('phase %d has been retired' % phase)
+            for seq in range(nchunks):
+                # Checked before every block: a read opened before the
+                # retirement must discover it on the next unread block.
+                if self._retired_floor(conn) > phase:
+                    raise HistoryRetired('phase %d has been retired' % phase)
+                row = conn.execute(
+                    'SELECT data FROM chunks WHERE phase=? AND member=? AND seq=?',
+                    (phase, member, seq)).fetchone()
+                if row is None:
+                    break
+                yield row[0]
+        finally:
+            conn.close()
+
+    # ----------------------------------------------------------- reclamation
+    def _dir_bytes(self):
+        """Sum of ``st_size`` for ordinary files in this database's directory."""
+        try:
+            names = os.listdir(self._dir)
+        except OSError:
+            return 0
+        total = 0
+        for name in names:
+            full = os.path.join(self._dir, name)
+            try:
+                info = os.stat(full)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+        return total
+
+    def reclaim(self, before, *, on_progress=None):
+        """Retire published phases below *before* and physically free space."""
+        if not _is_real_int(before) or not 0 <= before <= 64:
+            raise ValueError('before must be an integer in 0..64')
+        with self._db() as db:
+            current_phase = db.execute(
+                'SELECT phase FROM rounds WHERE id=1').fetchone()[0]
+            old_floor = self._retired_floor(db)
+        if before > current_phase:
+            raise ValueError('before must not exceed the open phase')
+        new_floor = max(old_floor, before)
+
+        newly_retired = 0
+        if new_floor > old_floor:
+            with self._db(True) as db:
+                newly_retired = self._deletable(db, new_floor, old_floor)
+                db.execute(
+                    "UPDATE meta SET value=? WHERE key='retired'",
+                    (str(new_floor),))
+        # A repeat/older call continues whatever a killed reclaim left behind.
+        start_bytes = self._dir_bytes()
+        pending = 0
+        with self._db() as db:
+            pending = self._deletable(db, new_floor)
+        notified = False
+
+        while True:
+            if (on_progress is not None and not notified
+                    and newly_retired >= _RECLAIM_MIN_NEW
+                    and pending >= _RECLAIM_HEADROOM
+                    and start_bytes - self._dir_bytes() >= _RECLAIM_SHRINK):
+                notified = True
+                on_progress()
+            with self._db(True) as db:
+                rows = db.execute(
+                    _DELETABLE_CHUNK, (new_floor, _RECLAIM_BATCH_ROWS)).fetchall()
+                if not rows:
+                    break
+                freed = sum(length for _, length in rows)
+                db.executemany(
+                    'DELETE FROM chunks WHERE rowid=?',
+                    ((rowid,) for rowid, _ in rows))
+                pending -= freed
+        return RECLAIMED
+
+
+def _retaining_factory(path, members, consumers):
+    """Implementation behind :meth:`Rendezvous.retaining`."""
+    path = os.fspath(path)
+    directory = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(directory):
+        raise ValueError('database directory does not exist')
+    return RetainedRendezvous(path, members, consumers)
 
 
 # ---------------------------------------------------------------- volume swap
