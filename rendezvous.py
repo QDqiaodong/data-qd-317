@@ -29,6 +29,8 @@ import stat
 import struct
 import tempfile
 import threading
+from array import array
+from collections.abc import Mapping
 from contextlib import closing, contextmanager
 
 MAX_SEATS = 16
@@ -2944,6 +2946,22 @@ class Deployment:
         phase = self._active()
         return phase, self._stream_image(phase)
 
+    def prepared_phase(self):
+        """Read-only report of the phase currently staged for activation.
+
+        Returns ``None`` when no update is pending, otherwise the integer
+        target phase recorded by a successful :meth:`stage`.  The active image
+        and the prepared update are never touched.
+        """
+        conn = sqlite3.connect(self._db_path, timeout=10)
+        try:
+            conn.execute('PRAGMA busy_timeout = 10000')
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key='prepared'").fetchone()
+        finally:
+            conn.close()
+        return None if row is None else int(row[0])
+
     def _stream_image(self, upto):
         npages = self._npages()
         if npages < 1:
@@ -3172,3 +3190,282 @@ class Deployment:
                 conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
             _fsync_dir(self.directory)
             return INSTALLED
+
+
+# ------------------------------------------------------------- upgrade waves
+def _is_name(value):
+    return isinstance(value, str) and value
+
+
+def _unique_names(items, label):
+    """Materialize a site-name iterable, rejecting duplicates and bad values."""
+    try:
+        iterator = iter(items)
+    except TypeError as exc:
+        raise ValueError('%s must be an iterable of site names' % label) from exc
+    names = []
+    seen = set()
+    for name in iterator:
+        if not _is_name(name):
+            raise ValueError('%s contains an invalid site name' % label)
+        if name in seen:
+            raise ValueError('%s contains duplicate site %r' % (label, name))
+        seen.add(name)
+        names.append(name)
+    return names
+
+
+def _validate_sites_tenants(sites, tenants, capacity):
+    if not isinstance(sites, Mapping):
+        raise ValueError('sites must be a mapping of site name to directory')
+    for name, directory in sites.items():
+        if not _is_name(name):
+            raise ValueError('sites contains an invalid site name')
+        if not isinstance(directory, (str, os.PathLike)) or not directory:
+            raise ValueError('site %r has an invalid deployment directory' % name)
+    known = set(sites)
+    if not isinstance(tenants, Mapping):
+        raise ValueError('tenants must be a mapping of tenant name to a triple')
+    parsed = {}
+    for tenant, spec in tenants.items():
+        if not _is_name(tenant):
+            raise ValueError('tenants contains an invalid tenant name')
+        if (not isinstance(spec, tuple) or len(spec) != 3
+                or not all(_is_real_int(value) for value in spec[1:])):
+            raise ValueError('tenant %r needs a (replicas, floor, min_phase) triple'
+                             % tenant)
+        replicas, floor, min_phase = spec
+        names = _unique_names(replicas, 'replicas of tenant %r' % tenant)
+        for name in names:
+            if name not in known:
+                raise ValueError('tenant %r names unknown site %r' % (tenant, name))
+        if not 1 <= floor <= len(names):
+            raise ValueError('tenant %r floor must be in 1..replicas' % tenant)
+        if not -1 <= min_phase <= MAX_TARGET_PHASE:
+            raise ValueError('tenant %r min_phase must be in -1..63' % tenant)
+        parsed[tenant] = (tuple(names), floor, min_phase)
+    if not _is_real_int(capacity) or not 1 <= capacity <= 18:
+        raise ValueError('capacity must be an integer in 1..18')
+    return known, parsed
+
+
+def _active_phase(directory):
+    deployment = Deployment(directory)
+    phase, pages = deployment.active()
+    # The stream is never drained; close its SQLite connection explicitly.
+    close = getattr(pages, 'close', None)
+    if close is not None:
+        close()
+    return phase
+
+
+def plan_waves(sites, tenants, online, targets, capacity):
+    """Partition *targets* into the fewest safe simultaneously-paused batches.
+
+    A batch is safe when every tenant keeps at least its floor of online
+    replicas whose baseline active phase reaches ``min_phase`` after the whole
+    batch is removed from service.  Offline sites, phase-short sites and the
+    post-upgrade phases of targets upgraded in earlier batches can never fill
+    a shortfall, so the same fixed baseline judges every batch.
+    """
+    known, parsed_tenants = _validate_sites_tenants(sites, tenants, capacity)
+    online_names = _unique_names(online, 'online')
+    target_names = _unique_names(targets, 'targets')
+    online_set = set(online_names)
+    target_set = set(target_names)
+    for name in online_set | target_set:
+        if name not in known:
+            raise ValueError('unknown site %r' % name)
+    if not target_set <= online_set:
+        raise ValueError('targets must be a subset of online sites')
+    if len(target_names) > 18:
+        raise ValueError('at most 18 targets may be scheduled')
+
+    # Read the baseline active phase of every online site once.  Only these
+    # observed phases decide safety; no deployment is ever modified.
+    baseline = {}
+    for name in online_names:
+        phase = _active_phase(sites[name])
+        if not _is_real_int(phase) or not -1 <= phase <= MAX_TARGET_PHASE:
+            raise ValueError('site %r reported an invalid active phase' % name)
+        baseline[name] = phase
+
+    # Per tenant: the online phase-qualified replicas and the slack that lets
+    # members of a batch stay outside the serving set.
+    constraints = []
+    for tenant, (replicas, floor, min_phase) in parsed_tenants.items():
+        eligible = tuple(name for name in replicas
+                         if name in online_set and baseline[name] >= min_phase)
+        slack = len(eligible) - floor
+        if slack < 0:
+            return None
+        if eligible:
+            constraints.append((eligible, slack))
+
+    if not target_names:
+        return ()
+
+    # Fixed index ordering keeps every derived structure input-independent.
+    target_names.sort()
+    index = {name: bit for bit, name in enumerate(target_names)}
+    size = len(target_names)
+    total = 1 << size
+    target_bit = {name: 1 << index[name] for name in target_names}
+
+    # safe[mask] says the batch represented by mask may pause together.
+    safe = bytearray(b'\x01') * total
+    for eligible, slack in constraints:
+        tenant_mask = 0
+        for name in eligible:
+            bit = target_bit.get(name)
+            if bit is not None:
+                tenant_mask |= bit
+        if tenant_mask == 0 or slack >= size:
+            continue
+        for mask in range(1, total):
+            if safe[mask] and (mask & tenant_mask).bit_count() > slack:
+                safe[mask] = 0
+    if capacity < size:
+        for mask in range(1, total):
+            if safe[mask] and mask.bit_count() > capacity:
+                safe[mask] = 0
+
+    # Memoized set-partition DP over masks: INF marks an unsolvable remainder.
+    infinity = size + 1
+    memo = array('H', [infinity]) * total
+    memo[0] = 0
+
+    if safe[total - 1]:
+        # A single batch covering every target is both feasible and optimal.
+        return (tuple(target_names),)
+
+    def waves_for(mask):
+        cached = memo[mask]
+        if cached != infinity:
+            return cached
+        anchor = mask & -mask
+        # Every partition has a wave containing the anchor target; only those
+        # waves need enumeration, which keeps the search branchless-duplicate
+        # free and deterministic.  Submasks are visited largest first.
+        rest = mask ^ anchor
+        lower = (mask.bit_count() + capacity - 1) // capacity
+        best = infinity
+        sub = rest
+        while True:
+            wave = sub | anchor
+            if safe[wave]:
+                tail = waves_for(mask ^ wave)
+                if tail < infinity:
+                    candidate = tail + 1
+                    if candidate < best:
+                        best = candidate
+                        # No partition can use fewer than ceil(size/cap) waves.
+                        if best <= lower:
+                            break
+            if sub == 0:
+                break
+            sub = (sub - 1) & rest
+        memo[mask] = best
+        return best
+
+    total_waves = waves_for(total - 1)
+    if total_waves >= infinity:
+        return None
+
+    waves = []
+    remaining = total - 1
+    while remaining:
+        anchor = remaining & -remaining
+        rest = remaining ^ anchor
+        sub = rest
+        chosen = None
+        while True:
+            wave = sub | anchor
+            # Submasks descend, so the first admissible wave is the largest
+            # canonical choice that still attains the optimal wave count.
+            if safe[wave] and memo[remaining ^ wave] + 1 == memo[remaining]:
+                chosen = wave
+                break
+            if sub == 0:
+                break
+            sub = (sub - 1) & rest
+        waves.append(tuple(target_names[bit]
+                           for bit in range(size) if chosen & (1 << bit)))
+        remaining ^= chosen
+    return tuple(waves)
+
+
+def apply_wave(sites, tenants, online, wave, capacity, phase):
+    """Recheck and install one planned batch at target *phase*.
+
+    Every refusal is decided before the first activation, so a rejected call
+    leaves every active image and every prepared update exactly as found.
+    """
+    if not _is_real_int(phase) or not 0 <= phase <= MAX_TARGET_PHASE:
+        raise ValueError('phase must be an integer in 0..63')
+    known, parsed_tenants = _validate_sites_tenants(sites, tenants, capacity)
+    wave_names = _unique_names(wave, 'wave')
+    online_names = _unique_names(online, 'online')
+    wave_set = set(wave_names)
+    online_set = set(online_names)
+    for name in wave_set | online_set:
+        if name not in known:
+            raise ValueError('unknown site %r' % name)
+    if len(wave_names) > capacity:
+        raise ValueError('the wave exceeds the batch capacity')
+
+    deployments = {}
+
+    def deployment_for(name):
+        deployment = deployments.get(name)
+        if deployment is None:
+            deployment = Deployment(sites[name])
+            deployments[name] = deployment
+        return deployment
+
+    def current_phase(name):
+        active_phase, pages = deployment_for(name).active()
+        close = getattr(pages, 'close', None)
+        if close is not None:
+            close()
+        return active_phase
+
+    # Recheck tenant headroom against this call's online set and the phases
+    # currently active on site, with the whole batch removed from service.
+    blocked = []
+    for tenant, (replicas, floor, min_phase) in parsed_tenants.items():
+        serving = 0
+        for name in replicas:
+            if name in online_set and name not in wave_set:
+                if current_phase(name) >= min_phase:
+                    serving += 1
+        if serving < floor:
+            blocked.append(tenant)
+    if blocked:
+        return 'blocked', tuple(sorted(blocked))
+
+    offline = sorted(name for name in wave_names if name not in online_set)
+    if offline:
+        return 'offline', tuple(offline)
+
+    not_prepared = []
+    for name in wave_names:
+        deployment = deployment_for(name)
+        active_phase, pages = deployment.active()
+        close = getattr(pages, 'close', None)
+        if close is not None:
+            close()
+        if active_phase == phase:
+            continue
+        if deployment.prepared_phase() != phase:
+            not_prepared.append(name)
+    if not_prepared:
+        return 'not_prepared', tuple(sorted(not_prepared))
+
+    for name in wave_names:
+        result = deployment_for(name).activate(phase)
+        if result != INSTALLED:
+            # All sites were verified ready above; losing that state is a
+            # storage failure, not an ordinary wave refusal.
+            raise RuntimeError('activation of site %r returned %r' % (name, result))
+    return 'installed', tuple(sorted(wave_names))
